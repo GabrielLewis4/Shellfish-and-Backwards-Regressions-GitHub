@@ -1,0 +1,392 @@
+---
+title: "Shellfish and Backwards Regressions"
+output:
+  html_document:
+    df_print: paged
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r, setup}
+library(Matrix)
+library(tidyverse)
+library(latex2exp)
+library(gridExtra)
+library(rstan)
+library(shinystan)
+
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+```
+
+Suppose we have a reasonably good regression model for the distribution
+of ocean temperatures at each day of the year. However, we'd like to
+predict the day-of-year which produced an observed temperature, or the
+day on which an observed sequence of temperatures ended. More generally, for any
+given value of a possibly multivariate outcome $y^*$ we'd like to
+estimate the values of the regressors $w$ that produced
+$y^*$. Less precisely, we'd like to run a regression backwards.
+
+Relatedly, we may have a set of observed temperature-sequences, and we may want to
+estimate the *distribution* of end-times of such sequences over the
+year. That is, we want to estimate the intensity of harvests over the year.
+
+#A full probability model of the data
+
+For each shell $i$, we have $n_i$ observations ordered in time. Each observation $(y_i^j, \Delta w_i^j)$ comprises a temperature $y_i^j$ which occurred at some time $w_i^j$ that is *unobserved*; we observe only the corresponding time-*displacement* $\Delta w_i^j =  w_i^j - w_i^{n_i}$, where $w_i^{n_i})$ is the unobserved time-of-harvest. These observations are collected into vectors $y_i = (y_i^1, \dots, y_i^{n_i})$, $\Delta w_i = (\Delta w_i^1, \dots, \Delta w_i^{n_i})$ in the usual fashion.
+
+To construct a tractable model, we are guided by the following fact: the distribution of ocean surface temperatures at each corresponding time of year can be estimated by regression from oceanographic data. We represent this regression model as a conditional density $p(y_i|w_i,\theta)$ with parameters $\theta$. For illustration, we will assume that temperatures are Normally distributed around a sinusoidal mean-function $\mu(w_i,\theta)$ with some covariance $V(w_i,\theta)$.
+
+$$p(y_i|w_i,\theta)= \mathcal{N}(y_i| \mu(w_i,\theta), V(w_i,\theta))$$
+
+Our model begins in total generality, with a joint probability distribution of the data given unobserved parameters $\theta, \lambda, \gamma$ (the roles of $\lambda, \gamma$ will be explained when they become relevant):
+
+$$
+p(y_i,\Delta w_i| \theta, \lambda, \gamma)
+$$
+
+The following identity reveals the data's dependence on harvest-times $w_i$:
+
+$$
+p(y_i,\Delta w_i| \theta, \lambda, \gamma)= \int p(y_i| \Delta w_i,w_i^{n_i},\theta,\lambda,\gamma)p(\Delta w_i|w_i^{n_i},\theta,\lambda, \gamma) p(dw_i^{n_i}|\theta,\lambda, \gamma)
+$$
+
+Note that the displacements $\Delta w_i $and final time $w_i^{n_i}$ together contain exactly the same information as the times $w_i$ themselves, so $p(y_i| \Delta w_i,w_i^{n_i},\theta,\lambda,\gamma) = p(y_i| w_i,\theta,\lambda,\gamma)$, which is nearly our regression model. For our regression model itself to appear, we must stipulate that $y_i| w_i$ is indeed modeled using only the regression parameters $\theta$, and no other parameters:
+
+$$p(y_i| w_i,\theta,\lambda,\gamma)=p(y_i| w_i,\theta)$$
+Similarly, it is a reasonable first approximation to assume that the marginal distribution of harvest-times has its own parameters $\lambda$ which do not include the other parameters:
+
+$$p(dw_i^{n_i}|\theta,\lambda, \gamma) = p(dw_i^{n_i}|\lambda)$$
+
+Next we assume that the displacements $\Delta w_i$ are fully determined by $w_i^{n_i}$ and a known spacing-vector $\gamma_i$ (e.g. the experimenter's choice of how to sample the shell) :
+
+$$
+p(\Delta w_i|w_i^{n_i},\theta,\lambda, \gamma) = \delta_{w_i^{n_i} + \gamma_i}(d\Delta w_i)
+$$
+
+where $\delta_x$ denotes the Dirac delta-distribution which places all probability at the vector $w_i^{n_i} + \gamma_i$ (applying the sum term-wise). 
+
+Thus, $p(\Delta w_i|w_i^{n_i},\theta,\lambda, \gamma)$ effectively drops out of the integration; to avoid further use of the ancillary $\gamma$, we will slightly abuse notation and write the following:
+
+$$
+p(y_i,\Delta w_i| \theta, \lambda)= \int p(y_i| \Delta w_i,w_i^{n_i},\theta) p(dw_i^{n_i}|\lambda)
+$$
+
+This integral poses computational challenges. A simple but effective solution is to use a discrete distribution, transforming integration into summation. Suppose we know there are arbitrarily many possible harvest-times $\mathring{w}_j$,
+$j=1,...,J$, with corresponding probabilities $\lambda_j$
+
+$$
+p(dw_i^{n_i}|\lambda) = \sum _j \delta_{\mathring{w}_j}(dw_i^{n_i})\lambda_j
+$$
+
+Now we see that the data-generating distribution is a finite mixture of regression-distributions, mixing over possible harvest times $\mathring{w}_j$ with corresponding probabilities $\lambda_j$
+
+$$
+p(y_i,\Delta w_i| \theta, \lambda) = \sum_j p(y_i| \Delta w_i,\mathring{w}_j,\theta)\lambda_j
+$$
+
+Each probability $\lambda_j$ may be interpreted as the "harvest-intensity" at time $\mathring{w}_j$; so inferences about $\lambda_j$ are of primary interest.
+
+In a Bayesian framework, inference is trivial, in theory: all one needs are prior probability distributions on $\theta, \lambda$.
+
+### Inference about individual shells using the mixture distribution
+This framework still allows us to draw inferences about individual shells: for
+each posterior draw of $\lambda$, simply generate the quantity
+
+$$
+\Pr(w^*_i = \mathring{w}_k|y_i,\theta,\lambda)=\frac{p(y_i|\mathring{w}_k,\theta)\lambda_k}{\sum_{j=1}^J p(y_i|\mathring{w}_j,\theta)\lambda_j}
+$$ 
+
+Intuitively, we can see from the above expression that we may draw fairly precise inferences about an individual shell even if the harvest-distribution remains largely unknown. For example, imagine that the $\lambda$ variables are drawn from some rather diffuse distribution centered on the uniform distribution (i.e. the harvest distribution is unknown), but $p(y_i|\mathring{w}_k,\theta)$ indicates that shell $y_i$ is well-explained by (has a relatively high probability under) some narrow range of $\mathring{w}_k$-values. Then $\Pr(w^*_i = \mathring{w}_k|y_i,\theta)$ can be relatively high over that range of $\mathring{w}_k$-values, even after averaging over the diffuse $\lambda$ distribution. In fact, we demonstrated this in our previous simulations.
+
+```{r}
+library(rstan)
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+
+
+```
+
+```{r shell-data-maker}
+
+
+shell_data_maker <- function(n_shells = 10, 
+                             n_per_shell = 4, 
+                             w_vals = (1:100)/100, 
+                             y_given_w_mean = function(w){1 + sin(2*pi*w)}, 
+                             y_given_w_sd = 0.1,
+                             w_ends = NULL
+                             ){
+if(is.null(w_ends)){
+  w_ends <- rep(quantile(w_vals, probs = 0.5, type = 1), n_shells)
+}
+  # if(!is.vector(w_ends) | (is.vector(w_ends) & length(w_ends) != n_shells)){
+  #   error("w_ends length must equal n_shells")
+  # }
+  #Set the w bounds of each shell, and bound the first w.
+  
+  shell_start_bound <- rep(quantile(w_vals, probs = 0.01, type = 1), n_shells)
+  
+  shell_data <- expand_grid(shell_id = 1:n_shells, obs_id = 1:n_per_shell) %>% 
+  group_by(shell_id) %>% 
+  mutate(w = sample(w_vals[(w_vals > shell_start_bound[shell_id]) & (w_vals < w_ends[shell_id])], replace = F, size = n_per_shell)
+         %>% sort() %>% setNames(nm = str_c("w", 1:(n_per_shell )))
+         ) %>% 
+  group_by(shell_id) %>% 
+  mutate(w_displace = w - last(w)) %>% 
+  rowwise() %>% 
+  mutate(
+    y = y_given_w_mean(w) + rnorm(n = 1, sd = y_given_w_sd)
+  )
+  
+  return(shell_data)
+}
+
+shell_data_maker(n_shells = 12, w_ends = sample((5:7)/10, size = 12, replace = T))
+shell_data_maker(n_shells = 12)
+
+
+```
+
+
+```{r}
+shell_data_maker() %>% ggplot() + geom_line(aes(x = w, y = y, color = as.factor(shell_id)))
+```
+
+
+### Code outline
+
+
+#### Iteration 1: fixed regressors
+
+```{r}
+reg_row_test <- function(w, beta){
+  cbind(1, sin(2*pi*w),  cos(2*pi*w))
+}
+
+reg_row_test(w = runif(n = 10), beta = c(1:3))%*%c(1,1,1)
+
+
+```
+
+
+```{r}
+shell_data_maker_stan <- function(n_shells = 10, 
+                             n_per_shell = 3, 
+                             w_vals = (1:100)/100, 
+                             y_given_w_mean = function(w){1 + sin(2*pi*w)},
+                             y_given_w_sd = 0.1,
+                             w_ends = NULL
+                             ){
+
+  
+ dat_in <- shell_data_maker(n_shells = n_shells, 
+                            n_per_shell = n_per_shell, 
+                            w_vals = w_vals, 
+                            y_given_w_mean = y_given_w_mean,
+                            y_given_w_sd = y_given_w_sd,
+                            w_ends = w_ends)
+ 
+ list(
+   data = dat_in,
+   stan_data = list(
+   n_obs = nrow(dat_in),
+   n_shells = n_shells,
+   n_per_shell = n_per_shell,
+   n_w_compon = length(w_vals),
+   y = dat_in$y,
+   w_displace = dat_in$w_displace,
+   w_vals = w_vals,
+   p_reg = 3,
+   reg_beta = c(1, 1, 0),
+   reg_sigma = y_given_w_sd
+   )
+ )
+ 
+
+}
+
+shell_data_maker_stan()
+
+```
+
+```{stan shellfish_1, echo=TRUE, output.var = "shellfish_1"}
+
+functions {
+  matrix model_mat(vector w, int length_w) {
+  return  append_col(rep_vector(1, length_w), append_col(sin(2*pi()*w), cos(2*pi()*w)));
+  }
+}
+data {
+  int<lower=1> n_obs;             // Total number of data points in all shells
+  int<lower=1> n_shells;          // Number of shells
+  int<lower=1> n_per_shell;       // Obs per shell. Assume constant here.
+  int<lower=1> n_w_compon;      // Number of possible w-values in mixture
+  
+  vector[n_obs] y;                // Temperature
+  vector[n_obs] w_displace;       // Displacement from final location
+  vector[n_w_compon] w_vals;       // Possible w-values in mixture
+
+  int<lower=1> p_reg;              // Number of regression coefficients
+  vector[p_reg] reg_beta;         // coeffs for y|x regression
+  real reg_sigma;                 // residual sigma for y|x regression
+  
+}
+parameters {
+  simplex[n_w_compon] lambda;            // mixing proportions
+//  ordered[n_w_compon] mu;             // locations of mixture components
+//  vector<lower=0>[n_w_compon] sigma;  // scales of mixture components
+}
+model {
+
+//Implicitly, prior lambda ~ Dirichlet(1,...1)
+  vector[n_w_compon] log_lambda = log(lambda);  // cache log calculation
+  
+  matrix[n_per_shell, n_per_shell] sigma_sq_mat = diag_matrix(square(rep_vector(reg_sigma, n_per_shell))); // Make regression covariance matrix per shell (inefficient)
+   
+    for (n in 1:(n_shells-1)) {
+  
+    // Update log-posterior lps with the contribution of lambda
+    vector[n_w_compon] lps = log_lambda;
+    
+    int obs_start = (n-1)*n_per_shell + 1;
+    
+    //int obs_start = 1;
+    //int obs_stop = 3;
+    
+    for (k in 1:n_w_compon) {
+    
+    // From observed w_displace, make a sequence of w-vals ending on the kth possible w-val
+    vector[n_per_shell] w_vals_k = w_vals[k] + segment(w_displace, obs_start, n_per_shell);
+    
+    //Make regression mean-function mu_n_k = E[y|w]
+    vector[n_per_shell] mu_n_k = model_mat(w_vals_k, n_per_shell)*reg_beta;
+    
+    //Add log p(y|x) to log lambda
+      lps[k] += multi_normal_lpdf(segment(y, obs_start, n_per_shell) | mu_n_k, sigma_sq_mat);
+    
+    }
+    
+    //For nth shell, update target (posterior distribution) with log of y_n ~ sum_k p(y_n|x_k, delta x_n)*lambda_k = log sum exp(lps)
+    target += log_sum_exp(lps);
+    
+    }
+  
+}
+
+```
+
+```{r}
+shellfish_1 %>% rstan::get_stancode() %>% write(file = "shellfish_1.stan")
+```
+
+
+```{r}
+set.seed(03497)
+
+#Set data parameters
+w_vals <- (1:12)/12
+n_shells <- 100
+n_per_shell <- 4
+w_probs <- c(rep(0, 5), rep(1/6, 6), rep(0,1))
+w_ends <- sample(w_vals, n_shells, replace = T, prob = w_probs)
+
+
+test_data <- shell_data_maker_stan(n_shells = n_shells, n_per_shell = n_per_shell, w_vals = w_vals, w_ends = w_ends)
+test_stan_data <- test_data$stan_data
+test_data <- test_data$data
+
+stan_out_test <- rstan::sampling(shellfish_1, data = test_stan_data)
+
+
+```
+
+```{r model-diagnostics}
+
+test_shinystan <- as.shinystan(stan_out_test)
+launch_shinystan(test_shinystan)
+
+
+```
+
+
+
+### Visualizing results
+```{r}
+
+test_endpoints <- test_data %>% group_by(shell_id) %>% arrange(obs_id) %>% summarise(end_w = last(w),
+                                                                                     end_y = last(y)) 
+true_endpoint_dist <- shell_data_maker(n_shells = 10000, n_per_shell = n_per_shell, w_vals = w_vals, w_ends = sample(w_vals, 10000, replace = T, prob = w_probs)) %>%
+  group_by(shell_id) %>% arrange(obs_id) %>% 
+  summarise(end_w = last(w)) %>% 
+  group_by(end_w) %>% 
+  summarise(w_probs = n()/10000)
+
+true_endpoint_dist <- tibble(end_w =w_vals ) %>% left_join(true_endpoint_dist) %>% mutate(
+  w_probs = w_probs %>% replace_na(0)
+)
+
+p1 <- test_data %>% ggplot() + 
+  geom_line(aes(x = w, y = y, color = as.factor(shell_id)), alpha = 0.25) + 
+  geom_point(data = test_endpoints, aes(x = end_w, y = end_y), color = "red")  +
+  xlim(0,1) +
+  xlab("Time") +
+  ylab("Temperature") +
+  labs(title = "Shell Data",
+       subtitle = str_c("N = ", n_shells, " shells"),
+       caption = "Endpoints in red"
+       ) +
+  scale_color_manual(values = rep("black", nrow(test_endpoints)), guide = "none") + 
+  theme_minimal()
+
+p2 <- tibble(x = w_vals,
+       mean = summary(stan_out_test)$summary[1:length(w_vals),"mean"],
+       ci_lo = summary(stan_out_test)$summary[1:length(w_vals),"2.5%"],
+       ci_hi = summary(stan_out_test)$summary[1:length(w_vals),"97.5%"]
+       ) %>% 
+  ggplot() + 
+  geom_line(aes(x = x, y = mean)) + 
+  geom_ribbon(aes(x = x, ymin = ci_lo, ymax = ci_hi), alpha = 0.5) +
+  geom_histogram(data = test_endpoints, aes(x = end_w, y = after_stat(count / sum(count))), fill = "red", alpha = 0.5, ) +
+  geom_line(data = true_endpoint_dist, aes(x = end_w, y = w_probs), color = "blue", alpha = 0.5) +
+  guides(color = "none", alpha = "none") +
+  xlim(0,1) +
+  xlab("Time") +
+  ylab("Inferential Probability") +
+  labs(title = "Bayesian inference concerning the distribution of shell harvest dates",
+       caption = "True sample distribution in red \n True population distribution in blue"
+       ) + 
+  theme_minimal()
+
+
+
+gridExtra::grid.arrange(p1, p2)
+
+```
+
+
+## Adding uncertainty in y
+
+We assumed that each $y_i$ is a sequence of temperatures $y_{ij}$ with
+known time-spacings $\Delta t_{ij}$ between them. Now we will assume
+that we only observe sequences of isotope-ratios $\mathring{w}_i$ and at
+distances $s_i$.
+
+We probably have a good model for how shells grow given the temperature
+(and perhaps also time-of-year), which will let us translate
+distance-spacings into time-spacings.
+
+We also have a model for how isotope-ratios depend on temperature
+
+#Appendix In standard regressions, the data-generating process of the
+regressors $w$, say $p(w|\lambda)$, where $\lambda$ are unobserved
+parameters of the process, is not modeled. Ignoring $p(w|\lambda)$ ---
+or more politely, modeling $p(w|\lambda)$ separately from our regression
+--- is valid only if the $w$-parameters $\lambda$ are actually
+irrelevant to inferences about the regression- parameters $\theta$. This
+generally holds only if certain independence assumptions are met:
+
+(1) $p(\theta, \lambda) = p(\theta) p(\lambda)$
+(2) $p(w|\theta,\lambda)=p(w|\lambda)$
+(3) $p(y|w,\theta,\lambda)=p(y|w,\theta)$
